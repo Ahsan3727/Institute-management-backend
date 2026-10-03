@@ -29,7 +29,12 @@ export async function verifyPassword(plain, hash) {
     return false;
   }
   try {
-    return await bcrypt.compare(plain, hash);
+    // If stored password is a bcrypt hash ($2a$, $2b$, or $2y$)
+    if (hash.startsWith('$2a$') || hash.startsWith('$2b$') || hash.startsWith('$2y$')) {
+      return await bcrypt.compare(plain, hash);
+    }
+    // Fallback: legacy plaintext password match
+    return plain === hash;
   } catch {
     return false;
   }

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import InstituteData from '@/models/InstituteData';
+import { resolveInstitute } from '@/lib/instituteScope';
 import seedData, { emptyData } from '@/state/seedData';
 
 export const dynamic = 'force-dynamic';
@@ -16,10 +17,15 @@ function sanitizeDocument(doc) {
   return obj;
 }
 
-export async function GET() {
+export async function GET(req) {
   try {
     await connectToDatabase();
-    let record = await InstituteData.findOne({ identifier: 'primary_institute' });
+    const { institute } = await resolveInstitute(req);
+
+    let record = institute;
+    if (!record) {
+      record = await InstituteData.findOne({ identifier: 'primary_institute' });
+    }
 
     if (!record) {
       const initial = emptyData();
@@ -27,11 +33,11 @@ export async function GET() {
         identifier: 'primary_institute',
         ...initial,
       });
-      return NextResponse.json({ ok: true, data: initial, source: 'mongodb_initialized' });
+      return NextResponse.json({ ok: true, data: initial, version: 0, source: 'mongodb_initialized' });
     }
 
     const data = sanitizeDocument(record);
-    return NextResponse.json({ ok: true, data, source: 'mongodb' });
+    return NextResponse.json({ ok: true, data, version: record.version || 0, source: 'mongodb' });
   } catch (error) {
     console.error('Error fetching data from MongoDB:', error);
     return NextResponse.json(
@@ -44,35 +50,42 @@ export async function GET() {
 export async function PUT(req) {
   try {
     await connectToDatabase();
-    const body = await req.json();
+    const body = await req.json().catch(() => ({}));
     const payload = body.data || body;
 
     if (!payload || !payload.students || !payload.teachers) {
       return NextResponse.json({ ok: false, error: 'Invalid institute dataset payload' }, { status: 400 });
     }
 
-    const updated = await InstituteData.findOneAndUpdate(
-      { identifier: 'primary_institute' },
-      {
-        $set: {
-          admin: payload.admin,
-          teachers: payload.teachers || [],
-          classes: payload.classes || [],
-          subjects: payload.subjects || [],
-          students: payload.students || [],
-          slos: payload.slos || [],
-          dailyLog: payload.dailyLog || [],
-          attendance: payload.attendance || [],
-          tests: payload.tests || [],
-          feePayments: payload.feePayments || [],
-          feeSubmissions: payload.feeSubmissions || [],
-          salaryPayments: payload.salaryPayments || [],
-        },
+    const { institute } = await resolveInstitute(req);
+    const filter = institute ? { _id: institute._id } : { identifier: 'primary_institute' };
+
+    // Notice: slos and dailyLog are intentionally OMITTED from $set below.
+    // They are updated atomically via /api/slos and /api/daily-log,
+    // which permanently prevents background syncs or stale tabs from overwriting them!
+    const updateOps = {
+      $set: {
+        admin: payload.admin,
+        teachers: payload.teachers || [],
+        classes: payload.classes || [],
+        subjects: payload.subjects || [],
+        students: payload.students || [],
+        attendance: payload.attendance || [],
+        tests: payload.tests || [],
+        feePayments: payload.feePayments || [],
+        feeSubmissions: payload.feeSubmissions || [],
+        salaryPayments: payload.salaryPayments || [],
       },
+      $inc: { version: 1 },
+    };
+
+    const updated = await InstituteData.findOneAndUpdate(
+      filter,
+      updateOps,
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
 
-    return NextResponse.json({ ok: true, data: sanitizeDocument(updated), source: 'mongodb_updated' });
+    return NextResponse.json({ ok: true, data: sanitizeDocument(updated), version: updated.version, source: 'mongodb_updated' });
   } catch (error) {
     console.error('Error updating data in MongoDB:', error);
     return NextResponse.json(
@@ -95,8 +108,11 @@ export async function POST(req) {
       newData = seedData();
     }
 
+    const { institute } = await resolveInstitute(req);
+    const filter = institute ? { _id: institute._id } : { identifier: 'primary_institute' };
+
     const updated = await InstituteData.findOneAndUpdate(
-      { identifier: 'primary_institute' },
+      filter,
       {
         $set: {
           admin: newData.admin,
@@ -112,6 +128,7 @@ export async function POST(req) {
           feeSubmissions: newData.feeSubmissions || [],
           salaryPayments: newData.salaryPayments || [],
         },
+        $inc: { version: 1 },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );

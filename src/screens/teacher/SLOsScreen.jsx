@@ -39,27 +39,50 @@ function FeedSlos() {
   const { data, addSlosFromLines, deleteSlo, editSlo } = useApp();
   const toast = useToast();
 
-  const [classId, setClassId] = useState(data.classes[0]?.id);
-  const [subjectId, setSubjectId] = useState(data.subjects[0]?.id);
+  const [classId, setClassId] = useState(data?.classes[0]?.id || '');
+  const [subjectId, setSubjectId] = useState(data?.subjects[0]?.id || '');
   const [term, setTerm] = useState('Term 1');
   const [text, setText] = useState('');
+  const [saving, setSaving] = useState(false);
   const [toDelete, setToDelete] = useState(null);
   const [editing, setEditing] = useState(null);
 
-  const classOptions = data.classes.map((c) => ({ label: c.name, value: c.id }));
-  const subjectOptions = data.subjects.map((s) => ({ label: s.name, value: s.id }));
+  // Keep selected classId/subjectId valid when data updates or loads
+  useEffect(() => {
+    if (data?.classes?.length > 0 && (!classId || !data.classes.some((c) => c.id === classId))) {
+      setClassId(data.classes[0].id);
+    }
+    if (data?.subjects?.length > 0 && (!subjectId || !data.subjects.some((s) => s.id === subjectId))) {
+      setSubjectId(data.subjects[0].id);
+    }
+  }, [data?.classes, data?.subjects, classId, subjectId]);
+
+  const classOptions = (data?.classes || []).map((c) => ({ label: c.name, value: c.id }));
+  const subjectOptions = (data?.subjects || []).map((s) => ({ label: s.name, value: s.id }));
   const termOptions = ['Term 1', 'Term 2', 'Term 3', 'Full Year'].map((t) => ({ label: t, value: t }));
 
-  const list = data.slos.filter((s) => s.classId === classId && s.subjectId === subjectId);
+  const list = (data?.slos || []).filter((s) => s.classId === classId && s.subjectId === subjectId);
 
-  function handleAdd() {
-    const count = addSlosFromLines(classId, subjectId, term, text);
-    if (count === 0) {
+  async function handleAdd() {
+    if (!text.trim()) {
       toast('Add at least one SLO line.', 'error');
       return;
     }
-    setText('');
-    toast(`${count} SLO(s) added.`, 'success');
+    if (!classId || !subjectId) {
+      toast('Please select a class and a subject.', 'error');
+      return;
+    }
+
+    setSaving(true);
+    const res = await addSlosFromLines(classId, subjectId, term, text);
+    setSaving(false);
+
+    if (res.ok) {
+      setText('');
+      toast(`${res.count} SLO(s) saved to server!`, 'success');
+    } else {
+      toast(res.error || 'Failed to save SLOs. Please try again.', 'error');
+    }
   }
 
   return (
@@ -74,12 +97,24 @@ function FeedSlos() {
         </div>
         <div className="mt-2.5">
           <Label>SLOs (one per line)</Label>
-          <TextField value={text} onChange={setText} placeholder="One SLO per line…" multiline rows={4} />
+          <TextField
+            value={text}
+            onChange={setText}
+            placeholder="One SLO per line…"
+            multiline
+            rows={4}
+            disabled={saving}
+          />
         </div>
-        <PrimaryButton title="Add New SLO" onClick={handleAdd} className="mt-3" />
+        <PrimaryButton
+          title={saving ? 'Saving to Server...' : 'Add New SLO'}
+          disabled={saving || !classId || !subjectId}
+          onClick={handleAdd}
+          className="mt-3"
+        />
       </Card>
 
-      <Card title="SLO List">
+      <Card title={`SLO List (${list.length})`}>
         {list.length === 0 ? (
           <EmptyNote>No SLOs fed for this class/subject yet.</EmptyNote>
         ) : (
@@ -102,10 +137,14 @@ function FeedSlos() {
         label="SLO text"
         initialValue={editing?.text || ''}
         onCancel={() => setEditing(null)}
-        onSave={(newText) => {
-          editSlo(editing.id, newText);
-          toast('SLO updated.', 'success');
-          setEditing(null);
+        onSave={async (newText) => {
+          const res = await editSlo(editing.id, newText);
+          if (res.ok) {
+            toast('SLO updated.', 'success');
+            setEditing(null);
+          } else {
+            toast(res.error || 'Failed to update SLO.', 'error');
+          }
         }}
       />
 
@@ -114,8 +153,13 @@ function FeedSlos() {
         title={toDelete ? `Delete "${toDelete.text}"?` : ''}
         body="This SLO will be removed from the list. Past activity logs referencing it are kept."
         onCancel={() => setToDelete(null)}
-        onConfirm={() => {
-          deleteSlo(toDelete.id);
+        onConfirm={async () => {
+          const res = await deleteSlo(toDelete.id);
+          if (res.ok) {
+            toast('SLO deleted.', 'success');
+          } else {
+            toast(res.error || 'Failed to delete SLO.', 'error');
+          }
           setToDelete(null);
         }}
       />
@@ -127,13 +171,24 @@ function TodayCoverage() {
   const { data, session, addDailyLog, slosCoveredSet } = useApp();
   const toast = useToast();
 
-  const [classId, setClassId] = useState(data.classes[0]?.id);
-  const [subjectId, setSubjectId] = useState(data.subjects[0]?.id);
+  const [classId, setClassId] = useState(data?.classes[0]?.id || '');
+  const [subjectId, setSubjectId] = useState(data?.subjects[0]?.id || '');
   const [type, setType] = useState('Taught');
   const [date, setDate] = useState(todayISO());
   const [checked, setChecked] = useState(new Set());
+  const [saving, setSaving] = useState(false);
 
-  const items = data.slos.filter((s) => s.classId === classId && s.subjectId === subjectId);
+  // Keep selected classId/subjectId valid when data updates or loads
+  useEffect(() => {
+    if (data?.classes?.length > 0 && (!classId || !data.classes.some((c) => c.id === classId))) {
+      setClassId(data.classes[0].id);
+    }
+    if (data?.subjects?.length > 0 && (!subjectId || !data.subjects.some((s) => s.id === subjectId))) {
+      setSubjectId(data.subjects[0].id);
+    }
+  }, [data?.classes, data?.subjects, classId, subjectId]);
+
+  const items = (data?.slos || []).filter((s) => s.classId === classId && s.subjectId === subjectId);
   const covered = slosCoveredSet();
 
   function toggle(id) {
@@ -145,27 +200,39 @@ function TodayCoverage() {
     });
   }
 
-  function handleSave() {
+  async function handleSave() {
     if (checked.size === 0) {
       toast('Tick at least one SLO first.', 'error');
       return;
     }
-    addDailyLog(classId, subjectId, date, type, [...checked], session.name);
-    setChecked(new Set());
-    toast("Saved — visible to Admin and Parents now.", 'success');
+    if (!classId || !subjectId) {
+      toast('Please select a class and a subject.', 'error');
+      return;
+    }
+
+    setSaving(true);
+    const res = await addDailyLog(classId, subjectId, date, type, [...checked], session.name);
+    setSaving(false);
+
+    if (res.ok) {
+      setChecked(new Set());
+      toast('Saved — visible to Admin and Parents now.', 'success');
+    } else {
+      toast(res.error || 'Failed to save daily log. Please try again.', 'error');
+    }
   }
 
   return (
     <Card title="Mark today's teaching / revision">
       <div className="flex gap-2">
         <SelectField
-          options={data.classes.map((c) => ({ label: c.name, value: c.id }))}
+          options={(data?.classes || []).map((c) => ({ label: c.name, value: c.id }))}
           value={classId}
           onChange={setClassId}
           className="flex-1"
         />
         <SelectField
-          options={data.subjects.map((s) => ({ label: s.name, value: s.id }))}
+          options={(data?.subjects || []).map((s) => ({ label: s.name, value: s.id }))}
           value={subjectId}
           onChange={setSubjectId}
           className="flex-1"
@@ -211,7 +278,12 @@ function TodayCoverage() {
         )}
       </div>
 
-      <PrimaryButton title="Save Today's Coverage" onClick={handleSave} className="mt-3" />
+      <PrimaryButton
+        title={saving ? 'Saving Today\'s Coverage...' : "Save Today's Coverage"}
+        disabled={saving || checked.size === 0}
+        onClick={handleSave}
+        className="mt-3"
+      />
     </Card>
   );
 }

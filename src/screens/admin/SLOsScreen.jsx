@@ -26,10 +26,14 @@ export default function AdminSLOsScreen() {
   const done = list.filter((s) => covered.has(s.id)).length;
   const pct = list.length ? Math.round((done / list.length) * 100) : 0;
 
-  function handleBulkImport(rows) {
-    bulkAddSlos(rows);
+  async function handleBulkImport(rows) {
+    const res = await bulkAddSlos(rows);
     setShowBulkModal(false);
-    toast(`Successfully imported ${rows.length} syllabus SLOs from Excel!`, 'success');
+    if (res?.ok) {
+      toast(`Successfully imported ${res.count || rows.length} syllabus SLOs from Excel!`, 'success');
+    } else {
+      toast(res?.error || 'Failed to import SLOs from Excel.', 'error');
+    }
   }
 
   return (

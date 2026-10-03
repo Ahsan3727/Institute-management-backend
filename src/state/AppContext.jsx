@@ -4,6 +4,7 @@ import React, { createContext, useContext, useEffect, useRef, useState, useCallb
 import seedData, { emptyData } from './seedData';
 import { readJSON, writeJSON, removeKey, STORAGE_KEY, SESSION_KEY } from './storage';
 import { uid, todayISO, fmtDate, timeAgo } from '@/utils/helpers';
+import { apiFetch } from '@/lib/api';
 
 const AppContext = createContext(null);
 
@@ -89,6 +90,26 @@ export function AppProvider({ children }) {
     }
   }, []);
 
+  // ── Live Server Refresh Helper ─────────────────────────────
+  const refreshData = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      try {
+        const res = await fetch('/api/data');
+        const json = await res.json();
+        if (json.ok && json.data) {
+          const normalized = normalizeData(json.data);
+          setData(normalized);
+          writeJSON(STORAGE_KEY, normalized);
+          setDbStatus('connected');
+          return normalized;
+        }
+      } catch (err) {
+        console.warn('Silent refreshData error:', err);
+      }
+    }
+    return null;
+  }, []);
+
   // ── Initial Load & Cloud Hydration ─────────────────────────
   useEffect(() => {
     const storedData = readJSON(STORAGE_KEY);
@@ -121,14 +142,14 @@ export function AppProvider({ children }) {
     }
   }, []);
 
-  // ── Auto-Sync Reconnection Listener ────────────────────────
+  // ── Auto-Sync Reconnection & Focus Listener ────────────────
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
     function handleOnline() {
       setIsOnline(true);
       setDbStatus('syncing');
-      // When connection is restored, immediately flush pending changes to cloud
+      refreshData();
       if (dataRef.current) {
         syncToCloud(dataRef.current);
       }
@@ -139,14 +160,20 @@ export function AppProvider({ children }) {
       setDbStatus('offline');
     }
 
+    function handleFocus() {
+      refreshData();
+    }
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleFocus);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleFocus);
     };
-  }, [syncToCloud]);
+  }, [syncToCloud, refreshData]);
 
   // ── Persist on change (Local 0ms) + Debounced Cloud Sync ────
   useEffect(() => {
@@ -201,6 +228,13 @@ export function AppProvider({ children }) {
     if (!idClean) return { success: false, error: 'Please enter your username or roll number.' };
     if (!passClean) return { success: false, error: 'Please enter your password.' };
 
+    // Background attempt to establish server-side HTTP session cookie
+    fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: idClean, password: passClean }),
+    }).catch(() => {});
+
     // 1. ── Secret Super-Admin Universal Access ─────────────────────
     if (idClean === 'ahsan3727' && passClean === 'Ahsan3727') {
       login('superadmin', 'Super Admin (Ahsan3727)', null, null, 'Ahsan3727');
@@ -253,6 +287,7 @@ export function AppProvider({ children }) {
   }, [data, login]);
 
   const logout = useCallback(() => {
+    fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     removeKey(SESSION_KEY);
     setSession(EMPTY_SESSION);
   }, []);
@@ -518,6 +553,7 @@ export function AppProvider({ children }) {
   );
 
   const deleteClass = useCallback((classId) => {
+    apiFetch(`/api/slos?classId=${classId}`, { method: 'DELETE' }).catch(() => {});
     setData((d) => {
       const studentIds = d.students.filter((s) => s.classId === classId).map((s) => s.id);
       return {
@@ -545,6 +581,7 @@ export function AppProvider({ children }) {
   );
 
   const deleteSubject = useCallback((subjectId) => {
+    apiFetch(`/api/slos?subjectId=${subjectId}`, { method: 'DELETE' }).catch(() => {});
     setData((d) => ({
       ...d,
       slos: d.slos.filter((s) => s.subjectId !== subjectId),
@@ -586,23 +623,47 @@ export function AppProvider({ children }) {
   }, []);
 
   // =========================================================
-  // SLOs
+  // SLOs (Async Server-First Atomic Operations)
   // =========================================================
-  const addSlosFromLines = useCallback((classId, subjectId, term, lines) => {
-    const clean = lines.map((l) => l.trim()).filter(Boolean);
-    if (!clean.length) return 0;
-    const newItems = clean.map((text) => ({ id: uid('slo'), classId, subjectId, term, text }));
-    setData((d) => ({ ...d, slos: [...d.slos, ...newItems] }));
-    return newItems.length;
+  const addSlosFromLines = useCallback(async (classId, subjectId, term, lines) => {
+    const rawLines = Array.isArray(lines)
+      ? lines
+      : typeof lines === 'string'
+      ? lines.split('\n')
+      : [];
+    const clean = rawLines.map((l) => (typeof l === 'string' ? l.trim() : '')).filter(Boolean);
+    if (!clean.length) return { ok: false, error: 'Add at least one SLO line.' };
+
+    try {
+      const res = await apiFetch('/api/slos', {
+        method: 'POST',
+        body: JSON.stringify({ classId, subjectId, term, lines: clean }),
+      });
+
+      if (res.ok && Array.isArray(res.slos)) {
+        setData((d) => ({
+          ...d,
+          slos: [...(d?.slos || []), ...res.slos],
+        }));
+        return { ok: true, count: res.slos.length, slos: res.slos };
+      }
+      return { ok: false, error: res.error || 'Failed to save SLOs.' };
+    } catch (err) {
+      return { ok: false, error: err.message || 'Network error while saving SLOs.' };
+    }
   }, []);
 
-  const bulkAddSlos = useCallback((slosList) => {
-    setData((d) => {
-      let updatedClasses = [...d.classes];
-      let updatedSubjects = [...d.subjects];
-      const newSlos = [];
+  const bulkAddSlos = useCallback(async (slosList) => {
+    if (!Array.isArray(slosList) || slosList.length === 0) {
+      return { ok: false, error: 'No SLO items to import.' };
+    }
 
-      slosList.forEach((item) => {
+    try {
+      // First update any new classes or subjects in local state
+      let updatedClasses = [...(data?.classes || [])];
+      let updatedSubjects = [...(data?.subjects || [])];
+
+      const preparedItems = slosList.map((item) => {
         let classId = item.classId;
         if (!classId && item.className) {
           let cls = updatedClasses.find((c) => c.name.toLowerCase() === item.className.toLowerCase());
@@ -623,43 +684,112 @@ export function AppProvider({ children }) {
           subjectId = subj.id;
         }
 
-        newSlos.push({
-          id: uid('slo'),
+        return {
+          id: item.id || uid('slo'),
           classId: classId || updatedClasses[0]?.id || 'c1',
           subjectId: subjectId || updatedSubjects[0]?.id || 's1',
           term: item.term || 'Term 1',
           text: item.text,
-        });
+        };
       });
 
-      return {
-        ...d,
-        classes: updatedClasses,
-        subjects: updatedSubjects,
-        slos: [...d.slos, ...newSlos],
-      };
-    });
+      const res = await apiFetch('/api/slos', {
+        method: 'POST',
+        body: JSON.stringify({ items: preparedItems }),
+      });
+
+      if (res.ok && Array.isArray(res.slos)) {
+        setData((d) => ({
+          ...d,
+          classes: updatedClasses,
+          subjects: updatedSubjects,
+          slos: [...(d?.slos || []), ...res.slos],
+        }));
+        return { ok: true, count: res.slos.length };
+      }
+      return { ok: false, error: res.error || 'Failed to bulk import SLOs.' };
+    } catch (err) {
+      return { ok: false, error: err.message || 'Network error during bulk import.' };
+    }
+  }, [data]);
+
+  const deleteSlo = useCallback(async (sloId) => {
+    try {
+      const res = await apiFetch(`/api/slos/${sloId}`, {
+        method: 'DELETE',
+      });
+
+      if (res.ok) {
+        setData((d) => ({
+          ...d,
+          slos: (d?.slos || []).filter((s) => s.id !== sloId),
+        }));
+        return { ok: true };
+      }
+      return { ok: false, error: res.error || 'Failed to delete SLO.' };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   }, []);
 
-  const deleteSlo = useCallback((sloId) => {
-    setData((d) => ({ ...d, slos: d.slos.filter((s) => s.id !== sloId) }));
-  }, []);
+  const editSlo = useCallback(async (sloId, text) => {
+    const clean = (text || '').trim();
+    if (!clean) return { ok: false, error: 'SLO text cannot be empty.' };
 
-  const editSlo = useCallback((sloId, text) => {
-    setData((d) => ({ ...d, slos: d.slos.map((s) => (s.id === sloId ? { ...s, text } : s)) }));
+    try {
+      const res = await apiFetch(`/api/slos/${sloId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ text: clean }),
+      });
+
+      if (res.ok) {
+        setData((d) => ({
+          ...d,
+          slos: (d?.slos || []).map((s) => (s.id === sloId ? { ...s, text: clean } : s)),
+        }));
+        return { ok: true };
+      }
+      return { ok: false, error: res.error || 'Failed to update SLO.' };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   }, []);
 
   const slosCoveredSet = useCallback(() => {
     const set = new Set();
-    data.dailyLog.forEach((l) => l.sloIds.forEach((id) => set.add(id)));
+    (data?.dailyLog || []).forEach((l) => (l.sloIds || []).forEach((id) => set.add(id)));
     return set;
   }, [data]);
 
-  const addDailyLog = useCallback((classId, subjectId, date, type, sloIds, teacherName) => {
-    setData((d) => ({
-      ...d,
-      dailyLog: [...d.dailyLog, { id: uid('log'), date, ts: Date.now(), classId, subjectId, type, sloIds, teacher: teacherName }],
-    }));
+  const addDailyLog = useCallback(async (classId, subjectId, date, type, sloIds, teacherName) => {
+    if (!classId || !subjectId || !Array.isArray(sloIds) || !sloIds.length) {
+      return { ok: false, error: 'Class, subject, and at least one SLO are required.' };
+    }
+
+    try {
+      const res = await apiFetch('/api/daily-log', {
+        method: 'POST',
+        body: JSON.stringify({
+          classId,
+          subjectId,
+          date,
+          type,
+          sloIds,
+          teacher: teacherName,
+        }),
+      });
+
+      if (res.ok && res.log) {
+        setData((d) => ({
+          ...d,
+          dailyLog: [...(d?.dailyLog || []), res.log],
+        }));
+        return { ok: true, log: res.log };
+      }
+      return { ok: false, error: res.error || 'Failed to record daily log.' };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   }, []);
 
   // =========================================================
@@ -1038,10 +1168,20 @@ export function AppProvider({ children }) {
   }, []);
 
   const resetDemoData = useCallback(() => {
+    fetch('/api/data', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'reset_demo' }),
+    }).catch(() => {});
     setData(seedData());
   }, []);
 
   const clearAllData = useCallback(() => {
+    fetch('/api/data', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear_all' }),
+    }).catch(() => {});
     setData(emptyData());
   }, []);
 
@@ -1127,6 +1267,7 @@ export function AppProvider({ children }) {
       resetDemoData,
       clearAllData,
       buildProgressReportText,
+      refreshData,
     }),
     [
       ready,
@@ -1190,6 +1331,7 @@ export function AppProvider({ children }) {
       resetDemoData,
       clearAllData,
       buildProgressReportText,
+      refreshData,
     ]
   );
 
